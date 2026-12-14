@@ -1,0 +1,33 @@
+[project]
+name = "pharmaguard"
+version = "0.1.0"
+description = "Drug prices (CMS NADAC) and FDA labels as MCP tools, answered by a routed Claude agent on AWS"
+requires-python = ">=3.12"
+dependencies = [
+    "anthropic>=2.20.0",
+    "fastapi>=0.168.0",
+    "mcp>=2.3.0",
+    "opentelemetry-exporter-otlp-proto-http>=1.46.1",
+    "opentelemetry-sdk>=1.46.1",
+    "pydantic>=2",
+    "uvicorn[standard]>=0.57.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.12.2,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "httpx>=0.29.0",
+    "pharmacli",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+]
+
+[tool.uv.sources]
+pharmacli = { git = "https://github.com/Alanjose23/pharmacli.git", rev = "1d27f28d0ee9077624e9f8ec568f088c429c7c2e" }
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

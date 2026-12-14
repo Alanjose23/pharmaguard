@@ -1,0 +1,82 @@
+# Every push and PR: tests, frontend type-check, Terraform validate.
+# Pushes to main also deploy: free retrieval eval gate -> image -> terraform apply -> smoke test.
+# AWS access is OIDC: GitHub holds no AWS keys and no API keys, only the repo variables
+# AWS_DEPLOY_ROLE_ARN, AWS_BUCKET and (optional) OTLP_ENDPOINT.
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked
+      - run: uv run pytest -q
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci --no-audit --no-fund && npm run build
+        working-directory: web
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+      - run: |
+          for d in infra/bootstrap infra/app; do
+            terraform -chdir=$d fmt -check && terraform -chdir=$d init -backend=false -input=false && terraform -chdir=$d validate
+          done
+
+  deploy:
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    concurrency: deploy        # never two terraform applies at once
+    permissions:
+      contents: read
+      id-token: write          # the OIDC token that assumes the deploy role
+    env:
+      AWS_REGION: us-east-1
+      TAG: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Fetch the built database
+        run: aws s3 cp "s3://${{ vars.AWS_BUCKET }}/data/pharmaguard.db" data/pharmaguard.db
+      - name: Retrieval and routing gate (no model calls, no cost)
+        run: uv sync --locked && uv run python evals/run.py --retrieval --min-recall 0.9 --min-router 0.95
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_wrapper: false
+      - name: Terraform init
+        working-directory: infra/app
+        run: terraform init -input=false -backend-config="bucket=${{ vars.AWS_BUCKET }}"
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
+      - name: Build and push the image
+        run: |
+          IMAGE="${{ steps.ecr.outputs.registry }}/pharmaguard:$TAG"
+          docker build -t "$IMAGE" .
+          docker push "$IMAGE"
+      - name: Terraform apply
+        working-directory: infra/app
+        run: >
+          terraform apply -input=false -auto-approve
+          -var "image_tag=$TAG" -var "otlp_endpoint=${{ vars.OTLP_ENDPOINT }}"
+      - name: Smoke test the live URL
+        working-directory: infra/app
+        run: |
+          URL="$(terraform output -raw url)"
+          URL="https://${URL#https://}"
+          for i in $(seq 1 30); do curl -fsS "$URL/health" && exit 0; sleep 20; done
+          echo "no healthy response from $URL" && exit 1
